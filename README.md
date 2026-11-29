@@ -2,6 +2,8 @@
 
 Airport Wait Time Predictor is a predictive analytics project that forecasts average CBP processing wait times at Charlotte Douglas International Airport (CLT). The project uses historical airport processing data, airport operating conditions, and weather information to estimate future wait times.
 
+The project uses Amazon S3, Athena, AWS Lambda, SageMaker AI, and API Gateway. Data preprocessing, model training, and predictions are performed in AWS
+
 [Full Project Documentation](docs/DOCUMENTATION.md)
 
 ## Group 9
@@ -15,13 +17,7 @@ Airport Wait Time Predictor is a predictive analytics project that forecasts ave
 
 ### Requirements
 
-The project requires Python 3 and the following libraries:
-
-- pandas
-- boto3
-- requests
-- scikit-learn
-- torch
+The project requires Python 3 and uses the deployed AWS API.
 
 ### Clone the Repository
 
@@ -39,13 +35,17 @@ source .venv/bin/activate
 
 ### Install Required Libraries
 
+For the demo: 
 ```bash
-pip install -r requirements.txt
+python -m pip install requests
+```
+
+For submitting AWS preprocessing, training, and deployment jobs:
+```bash
+python -m pip install -r requirements.txt
 ```
 
 ## Get Started/Demo
-
-This script loads the cleaned data, trains and evaluates the Random Forest regression model, asks the user for a future date and hour, retrieves forecast weather from Open-Meteo, estimates airport operating conditions from historical data, and produces a predicted CBP processing wait time. The demo does not use AWS, although this functionality still exists in the full pipeline (as listed below).
 
 Run:
 
@@ -53,79 +53,49 @@ Run:
 python bin/demo.py
 ```
 
-This script loads the cleaned data, trains a Random Forest regression model, and evaluates the model using Mean Absolute Error (MAE) and R-squared.
+Enter a date between today and seven days from today and an hour from 0 to 23. Dates and hours are interpreted in the Charlotte time zone (America/New_York).
+
+The demo sends the date and hour to the deployed REST API. AWS Lambda retrieves forecast weather from Open-Meteo, and the SageMaker serverless endpoint estimates airport operating conditions and makes a prediction. The demo displays the estimated passenger count, flight count, booths used, forecast weather, and predicted average CBP processing wait time in minutes.
 
 ## Full Project
 
-The complete project uses Amazon S3 for data and model storage and Open-Meteo for weather data.
-
-Run the pipeline in the following order.
+The full project uses AWS resources. The initial dataset is stored in Amazon S3 before the pipeline is run.
 
 ### 1. Retrieve Historical Weather Data
 
-```bash
-python src/get_weather_data.py
-```
-
-This script retrieves historical temperature, precipitation, and wind speed from the Open-Meteo API and uploads the data to Amazon S3.
+Deploy `src/get_weather_data.py` as the `airport-get-weather` Lambda function and invoke it with an empty JSON test event.
 
 ### 2. Preprocess the Data
 
+Run:
 ```bash
 python src/preprocessing.py
 ```
 
-This script downloads the historical CBP airport data and historical weather data from Amazon S3.
+The script submits SQL queries to Amazon Athena. Athena creates time features, joins airport and weather records by date and hour, removes missing and invalid values, and selects the model features. The query results are copied directly within S3 to `data/clean_wait_times.csv`.
 
-It then:
+### 3. Train and Deploy the Model
 
-- Converts dates into a usable format.
-- Creates hour, day-of-week, and month features.
-- Combines the airport and weather datasets using date and hour.
-- Removes missing and invalid values.
-- Selects the features needed by the model.
-- Uploads the cleaned training data back to Amazon S3.
-
-### 3. Train the Model
-
+Run:
 ```bash
-python src/train_model.py
+python src/deploy.py
 ```
 
-This script downloads the cleaned dataset from Amazon S3, splits it into training and testing sets, and trains a `RandomForestRegressor`.
+The script starts a SageMaker training job that runs `src/train_model.py`. The training job reads the cleaned dataset from S3, splits it into training and testing sets, trains a `RandomForestRegressor`, and evaluates the model using MAE and R-squared. SageMaker stores the model artifact in S3.
 
-The model is evaluated using:
-
-- Mean Absolute Error (MAE)
-- R-squared
-
-The trained model is saved and uploaded to Amazon S3.
+The deployment script then creates a SageMaker serverless endpoint named `airport-wait-time`. The endpoint uses the trained model and historical data to make predictions.
 
 ### 4. Make a Prediction
 
-```bash
-python src/predict.py
-```
+Deploy `src/predict.py` as the `airport-predict` Lambda function. Connect it to a REST API in API Gateway using a `GET /predict` method with Lambda proxy integration, and deploy the API to the `prod` stage.
 
-The user enters:
+The API accepts `date` and `hour` query parameters. The prediction Lambda retrieves the forecast weather and invokes the SageMaker endpoint, which estimates passenger count, flight count, and booth usage from historical records before predicting wait time.
 
-- A future date
-- An hour of the day
-
-The requested date must be between the current date and seven days in the future.
-
-The program then:
-
-- Estimates passenger count using similar historical records.
-- Estimates flight count using similar historical records.
-- Estimates booth usage using similar historical records.
-- Retrieves forecast temperature, precipitation, and wind speed from Open-Meteo.
-- Downloads the trained model from Amazon S3.
-- Predicts the average CBP processing wait time in minutes.
+Once deployed, users can make predictions through `bin/demo.py` without running the training pipeline again.
 
 ## Model
 
-The model is a Random Forest regression model.
+The model is a Random Forest regression model with 100 trees and a random state of 42. The dataset is split into 80% training and 20% testing data.
 
 The input features are:
 
@@ -143,12 +113,12 @@ The output is `AverageWait`, which represents the predicted average CBP processi
 
 ## Data
 
-The historical airport data comes from CBP Airport Wait Times data for Charlotte Douglas International Airport.
+The historical airport data comes from CBP Airport Wait Times data for Charlotte Douglas International Airport. The project uses data covering May 3, 2023 through September 25, 2026. Historical and forecast weather information is retrieved from the Open-Meteo API.
 
 The cleaned training dataset is included in:
 
 ```text
-data/clean_wait_times.csv
+s3://dtsc3601-airport/data/clean_wait_times.csv
 ```
 
 The cleaned dataset contains:
@@ -170,23 +140,27 @@ Historical and forecast weather information is retrieved from the Open-Meteo API
 
 ### `bin/demo.py`
 
-Provides a quick way to train and evaluate the model using the cleaned dataset included in the repository.
+Collects user input, sends an API request, and displays the prediction returned from AWS.
 
 ### `src/get_weather_data.py`
 
-Retrieves historical weather information from the Open-Meteo API and uploads it to Amazon S3.
+Runs in Lambda, retrieves historical weather information from Open-Meteo, and writes it directly to S3.
 
 ### `src/preprocessing.py`
 
-Downloads historical airport and weather data, combines and cleans the datasets, and uploads the processed training data to Amazon S3.
+Submits Athena SQL queries that combine and clean the historical airport and weather data, then copies the processed dataset within S3.
 
 ### `src/train_model.py`
 
-Downloads the processed training data, trains and evaluates the Random Forest regression model, and uploads the trained model to Amazon S3.
+Trains and evaluates the Random Forest in SageMaker. Also contains the inference functions that load the model, estimate airport conditions, and make predictions in the deployed endpoint.
 
 ### `src/predict.py`
 
-Downloads the trained model, estimates future airport operating conditions, retrieves forecast weather, and produces a predicted wait time.
+Runs in Lambda, validates the requested date and hour, retrieves forecast weather, invokes the SageMaker endpoint, and returns a JSON response.
+
+### `src/deploy.py`
+
+Starts a SageMaker training job and deploys the resulting model to a serverless endpoint.
 
 ## Project Structure
 
@@ -204,7 +178,9 @@ AirportPredictor/
 │   ├── get_weather_data.py
 │   ├── preprocessing.py
 │   ├── train_model.py
-│   └── predict.py
+│   ├── deploy.py
+│   ├── predict.py
+│   └── requirements.txt
 └── data/
     └── clean_wait_times.csv
 ```

@@ -4,47 +4,42 @@
 
 Airport Wait Time Predictor is a predictive analytics project that forecasts average CBP processing wait times at Charlotte Douglas International Airport (CLT). The project uses historical CBP processing data, airport operating conditions, and weather information to predict future average wait times.
 
-The project contains two ways to run the model:
-- `bin/demo.py` provides a standalone demo that does not require AWS.
-- The scripts in `src/` provide the complete version that uses Amazon S3 for data and model storage.
+The project uses Amazon S3 for storage, AWS Lambda for weather ingestion and prediction requests, Amazon Athena for data preprocessing, SageMaker AI for training and serverless inference, and API Gateway for the REST API.
+- `bin/demo.py` is the client that sends prediction requests to the deployed API and displays the results.
+- The scripts in `src/` implement the AWS data processing, training, deployment, and prediction pipeline.
 
 ---
 
 ## bin/demo.py
 
-`demo.py` provides a standalone version of the Airport Wait Time Predictor.
-It uses the cleaned dataset included in the repository and does not require access to AWS.
+`demo.py` provides a command-line interface for the Airport Wait Time Predictor. It requires the `requests` library.
 
 ### How It Works
 
-1. Loads `data/clean_wait_times.csv`.
-2. Separates the model features from the `AverageWait` target variable.
-3. Splits the dataset into training and testing sets.
-4. Trains a Random Forest regression model.
-5. Calculates Mean Absolute Error (MAE) and R-squared.
-6. Asks the user for a future date and hour.
-7. Finds historical records with similar time information.
-8. Estimates passenger count, flight count, and booth usage from the historical data.
-9. Retrieves forecast weather from the Open-Meteo API.
-10. Creates the input data for the model.
-11. Predicts the average CBP processing wait time.
+1. Asks the user for a date and hour.
+2. Sends a GET request to the API Gateway URL using `date` and `hour` query parameters.
+3. Receives the JSON response from the prediction API.
+4. Displays an error if the request fails or the API returns an unsuccessful HTTP status code.
+5. Displays the estimated airport conditions, forecast weather, and predicted wait time.
 
 ### User Input
 
 The user enters:
 
-- Future date
-- Hour of the day
+- Date in `YYYY-MM-DD` format, between today and seven days from today, inclusive.
+- Hour of the day as an integer from 0 to 23.
+
+The date and hour are interpreted in the America/New_York time zone.
 
 ### Automatically Retrieved or Estimated Data
 
-The program automatically estimates:
+The SageMaker endpoint estimates:
 
 - Passenger count
 - Flight count
 - Number of booths being used
 
-The program retrieves the following weather information from Open-Meteo:
+The prediction Lambda retrieves the following forecast weather information from Open-Meteo:
 
 - Temperature
 - Precipitation
@@ -52,11 +47,12 @@ The program retrieves the following weather information from Open-Meteo:
 
 ### Output
 
-The output is a predicted average CBP processing wait time in minutes.
+The output is a predicted average CBP processing wait time in minutes, along with the estimated conditions and forecast weather.
 
-Run the demo with:
+Run the demo from the repository root with:
 
 ```bash
+python -m pip install requests
 python bin/demo.py
 ```
 
@@ -64,69 +60,60 @@ python bin/demo.py
 
 ## src/get_weather_data.py
 
-`get_weather_data.py` retrieves the historical weather information used during model training.
+`get_weather_data.py` retrieves the historical weather information used during model training. It runs as an AWS Lambda function named `airport-get-weather`.
 
 ### How It Works
 
 1. Connects to the Open-Meteo historical weather API.
-2. Requests hourly weather data for the CLT area.
-3. Retrieves:
-   - Temperature
-   - Precipitation
-   - Wind speed
-4. Converts the API response into a pandas DataFrame.
-5. Saves the weather data as `weather_data.csv`.
-6. Uploads the weather data to Amazon S3.
+2. Requests hourly weather data from May 3, 2023 through September 25, 2026 for the CLT area (latitude 35.214, longitude -80.943).
+3. Retrieves temperature in Fahrenheit, precipitation in inches, and wind speed in miles per hour using the America/New_York time zone.
+4. Converts the hourly API response into CSV format in memory.
+5. Writes the CSV directly to `s3://dtsc3601-airport/api/weather_data.csv` using `s3.put_object()`.
 
-The historical weather data is used with the historical airport data during preprocessing.
-
-Run with:
-
-```bash
-python src/get_weather_data.py
-```
+To run, deploy the file as `lambda_function.py` in Lambda with the handler `lambda_function.lambda_handler`, and invoke the function using an empty JSON test event.
 
 ---
 
 ## src/preprocessing.py
 
-`preprocessing.py` prepares the historical airport and weather data for model training.
+`preprocessing.py` prepares the historical airport and weather data for model training using Amazon Athena.
 
 ### How It Works
 
-1. Downloads the historical CBP airport wait-time data from Amazon S3.
-2. Downloads the historical weather data from Amazon S3.
-3. Reads both datasets using pandas.
-4. Converts the flight date into a datetime value.
-5. Creates the following time features:
-   - `hour`
-   - `day_of_week`
-   - `month`
-6. Matches the airport data with weather data using date and hour.
-7. Removes missing values.
-8. Removes invalid negative values.
-9. Keeps only the features needed by the prediction model.
-10. Saves the cleaned data as `clean_wait_times.csv`.
-11. Uploads the cleaned dataset back to Amazon S3.
+1. Copies the original historical CBP data within S3 into `raw/cbp/wait_times.csv` so that the raw airport data is separate from the cleaned data.
+2. Creates the Athena database `airport_predictor` and external tables `cbp` and `weather` if they do not already exist.
+3. Submits SQL queries using boto3 and checks their execution status until completion.
+4. Creates the following time features:
+   - `hour` from the first two characters of the CBP hour range.
+   - `day_of_week` from the flight date (Monday = 0, Sunday = 6).
+   - `month` from the flight date.
+5. Matches the airport data with the weather data using date and hour through an `INNER JOIN`.
+6. Converts numeric fields using `TRY_CAST` and filters missing, invalid, and negative airport values and missing weather values.
+7. Selects the nine model features and target variable and orders the rows by flight date and hour.
+8. Checks that the Athena query returned data.
+9. Copies the Athena result CSV directly within S3 to `data/clean_wait_times.csv`.
 
 ### Cleaned Data Features
 
-The processed dataset contains:
+The processed dataset generated by Athena contains the following columns:
 
-- `hour`
-- `day_of_week`
-- `month`
-- `TotalPassengerCount`
-- `FlightCount`
-- `BoothsUsed`
-- `temperature`
-- `precipitation`
-- `wind_speed`
-- `AverageWait`
+| Athena CSV column | Model column |
+| --- | --- |
+| `hour` | `hour` |
+| `day_of_week` | `day_of_week` |
+| `month` | `month` |
+| `totalpassengercount` | `TotalPassengerCount` |
+| `flightcount` | `FlightCount` |
+| `boothsused` | `BoothsUsed` |
+| `temperature` | `temperature` |
+| `precipitation` | `precipitation` |
+| `wind_speed` | `wind_speed` |
+| `averagewait` | `AverageWait` |
 
-Run with:
+Run with AWS credentials authorized to use S3, Athena, and the Glue Data Catalog:
 
 ```bash
+export AWS_DEFAULT_REGION=us-east-1
 python src/preprocessing.py
 ```
 
@@ -134,26 +121,24 @@ python src/preprocessing.py
 
 ## src/train_model.py
 
-`train_model.py` trains and evaluates the airport wait-time prediction model.
+`train_model.py` trains and evaluates the airport wait-time prediction model in a SageMaker training job. It also contains the functions that run inside the SageMaker inference container.
 
-### How It Works
+### How It Works — Training
 
-1. Downloads `clean_wait_times.csv` from Amazon S3.
-2. Reads the cleaned dataset using pandas.
-3. Separates the input features from the target variable.
-4. Splits the dataset into training and testing sets.
-5. Creates a Random Forest regression model.
+1. Reads `clean_wait_times.csv` from the SageMaker training input directory (`SM_CHANNEL_TRAIN`). SageMaker stages the dataset from S3.
+2. Reads the data using pandas and renames the airport-related columns to match the original model feature names.
+3. Separates the nine input features from the target variable.
+4. Splits the dataset into training and testing sets using an 80/20 split and a random state of 42.
+5. Creates a Random Forest regression model with 100 estimators and a random state of 42.
 6. Trains the model using the training data.
 7. Makes predictions using the testing data.
-8. Calculates model performance using:
-   - Mean Absolute Error (MAE)
-   - R-squared
-9. Saves the trained model as `wait_time_model.pt`.
-10. Uploads the trained model to Amazon S3.
+8. Calculates Mean Absolute Error (MAE) and R-squared.
+9. Saves the trained model as `wait_time_model.pt` using `torch.save()` and saves a copy of the cleaned historical dataset in the SageMaker model directory (`SM_MODEL_DIR`).
+10. SageMaker packages the output directory as `model.tar.gz` and stores the artifact in S3.
 
 ### Model
 
-The project uses a RandomForestRegressor model
+The project uses a scikit-learn `RandomForestRegressor`. Random Forest can learn nonlinear relationships between airport traffic, processing capacity, time, and weather. PyTorch is used to serialize and load the trained model and to provide the SageMaker framework container; the regression model itself is not a PyTorch neural network.
 
 ### Input Features
 
@@ -171,71 +156,136 @@ The model uses nine input features:
 
 ### Target Variable
 
-The target variable is Average Wait. `AverageWait` represents the average CBP processing wait time in minutes.
+The target variable is `AverageWait`, which represents the average CBP processing wait time in minutes.
 
 ### Evaluation
 
 The model is evaluated using:
 
-- Mean Absolute Error (MAE)
-- R-squared
+- Mean Absolute Error (MAE): the average absolute difference between the predicted and actual wait times.
+- R-squared: the proportion of variation in the observed wait times explained by the model on the test set.
 
-The current model has produced approximately:
-MAE: 6.52
-R2: 0.24
+The completed SageMaker training job produced:
 
-Run with:
+| Metric | Result |
+| --- | ---: |
+| MAE | 6.55 minutes |
+| R-squared | 0.24 |
+
+The model has an average absolute error of about 6.55 minutes on the held-out historical data and explains about 24% of the variation in that test set.
+
+### How It Works
+
+The same file contains four functions used by the SageMaker endpoint:
+
+| Function | Purpose |
+| --- | --- |
+| `model_fn()` | Loads the serialized Random Forest onto the CPU and reads the historical dataset packaged with it. |
+| `input_fn()` | Converts the incoming JSON request into Python data. |
+| `predict_fn()` | Estimates airport operating conditions, creates a row containing all nine features, and runs the trained model. |
+| `output_fn()` | Serializes the prediction and conditions into a JSON response. |
+
+### Historical Estimates
+
+The endpoint first searches for records with the same hour, day of week, and month. If no records are available, it searches by hour and month, then by hour alone. If no records are available for the requested hour, it returns an error instead of using unrelated hours.
+
+The mean passenger count, flight count, and booth usage are rounded to integers. This allows the model to estimate future airport operating conditions without requiring the user to know these values.
+
+The training file is executed by SageMaker through `src/deploy.py`. The inference functions are invoked by the SageMaker endpoint.
+
+---
+
+## src/deploy.py
+
+`deploy.py` submits the SageMaker training job and deploys the trained model to a serverless inference endpoint.
+
+### How It Works
+
+1. Gets the SageMaker execution role and creates a session with the project S3 bucket.
+2. Configures a SageMaker PyTorch estimator using `train_model.py` and the `src/` source directory.
+3. Calls `estimator.fit()` with the cleaned S3 dataset.
+4. Waits for training to complete and creates a SageMaker model using the trained model artifact and inference code.
+5. Configures an on-demand serverless inference endpoint using `ServerlessInferenceConfig`.
+6. Deploys the model to an endpoint named `airport-wait-time`.
+
+### Deployment Configuration
+
+| Setting | Value |
+| --- | --- |
+| AWS region | `us-east-1` |
+| Training instance | `ml.g5.xlarge` |
+| Instance count | 1 |
+| Maximum training runtime | 900 seconds |
+| PyTorch framework version | 2.5.1 |
+| Container Python version | 3.11 |
+| Training input | `s3://dtsc3601-airport/data/clean_wait_times.csv` |
+| Training output prefix | `s3://dtsc3601-airport/models/` |
+| Inference endpoint | `airport-wait-time` |
+| Serverless memory | 3,072 MB |
+| Maximum concurrency | 2 |
+| Provisioned concurrency | None |
+| Model server workers | 1 |
+
+Run from the repository root in a SageMaker notebook environment with an authorized role:
 
 ```bash
-python src/train_model.py
+python -m pip install -r requirements.txt
+python src/deploy.py
 ```
 
 ---
 
 ## src/predict.py
 
-`predict.py` is the full AWS-based prediction program.
+`predict.py` runs as an AWS Lambda function named `airport-predict`. It is the connection between API Gateway, the Open-Meteo forecast API, and the SageMaker endpoint.
 
 ### How It Works
 
-1. Downloads the trained model from Amazon S3.
-2. Loads the trained model.
-3. Downloads the cleaned historical dataset from Amazon S3.
-4. Asks the user for:
-   - Future date
-   - Hour
-5. Calculates the month and day of the week.
-6. Finds historical records with similar time information.
-7. Estimates:
-   - Passenger count
-   - Flight count
-   - Booth usage
-8. Requests forecast weather from the Open-Meteo API.
-9. Retrieves:
-   - Temperature
-   - Precipitation
-   - Wind speed
-10. Creates a row containing all nine model features.
-11. Sends the input data to the trained model.
-12. Displays the predicted average CBP processing wait time.
+1. Receives `date` and `hour` from the API Gateway query string.
+2. Validates the date format, the hour (0–23), and the seven-day date range using the America/New_York time zone.
+3. Calculates the day of week and month.
+4. Requests hourly forecast weather from the Open-Meteo API for the CLT area.
+5. Finds the forecast corresponding to the requested date and hour and checks that the weather values are available.
+6. Creates a JSON request containing hour, day of week, month, temperature, precipitation, and wind speed.
+7. Calls the SageMaker endpoint `airport-wait-time` using `invoke_endpoint()`.
+8. The endpoint estimates the remaining three features and makes the Random Forest prediction.
+9. Returns a JSON response to API Gateway, including the estimated conditions, weather, and predicted average CBP wait time.
 
-### Historical Estimates
+### API Request
 
-The program first searches for records with the same:
+The deployed REST API uses the `GET /predict` method under the `prod` stage. The API Gateway base URL is configured in `bin/demo.py`.
 
-- Hour
-- Day of week
-- Month
-
-If an exact group is unavailable, it uses a broader group of historical records.
-
-This allows the program to estimate airport operating conditions without requiring the user to know passenger counts, flight counts, or booth staffing.
-
-Run with:
-
-```bash
-python src/predict.py
+```text
+GET /prod/predict?date=2026-11-29&hour=14
 ```
+
+This is an example. For new requests, use a date within the current seven-day prediction window.
+
+### API Response
+
+A successful Lambda test for November 29, 2026 at 2 PM returned the following values:
+
+```json
+{
+  "passengers": 540,
+  "flights": 3,
+  "booths": 7,
+  "temperature": 63.9,
+  "precipitation": 0.0,
+  "wind_speed": 12.9,
+  "predicted_wait": 9.74
+}
+```
+
+The `predicted_wait` value is in minutes. Passenger counts, flight counts, and booth counts are estimated from historical records, and the weather values were forecasts at the time of testing.
+
+| HTTP status | Meaning |
+| --- | --- |
+| 200 | Prediction returned successfully. |
+| 400 | Invalid date or hour, unavailable forecast time, or no historical records for the requested hour. |
+| 502 | The weather API or SageMaker endpoint request failed, or weather data was incomplete. |
+
+The Lambda handler wraps the response in `statusCode`, `headers`, and a JSON-encoded `body` for Lambda proxy integration. API Gateway returns the decoded response body to the client.
 
 ---
 
@@ -243,39 +293,27 @@ python src/predict.py
 
 ### `hour`
 
-The hour of the day for the prediction.
-
-Airport traffic and processing times can vary throughout the day.
+The hour of the day for the prediction, from 0 to 23. Airport traffic and processing times can vary throughout the day.
 
 ### `day_of_week`
 
-The day of the week represented as a numeric value.
-
-This allows the model to learn differences between different days of the week.
+The day of the week represented as a numeric value, where Monday is 0 and Sunday is 6. This allows the model to learn differences between different days of the week.
 
 ### `month`
 
-The month of the year.
-
-This allows the model to account for seasonal travel patterns.
+The month of the year, from 1 to 12. This allows the model to account for seasonal travel patterns.
 
 ### `TotalPassengerCount`
 
-The number of passengers being processed during the time period.
-
-Higher passenger volume may increase processing wait times.
+The number of passengers being processed during the time period. Higher passenger volume may increase processing wait times.
 
 ### `FlightCount`
 
-The number of flights represented during the time period.
-
-Flight volume provides another measurement of airport activity.
+The number of flights represented during the time period. Flight volume provides another measurement of airport activity.
 
 ### `BoothsUsed`
 
-The number of CBP processing booths being used.
-
-This represents the available processing capacity.
+The number of CBP processing booths being used. This represents the available processing capacity.
 
 ### `temperature`
 
@@ -287,72 +325,79 @@ The forecast or historical precipitation in inches.
 
 ### `wind_speed`
 
-The forecast or historical wind speed in miles per hour.
-
-Weather features are included because weather conditions may affect airport operations.
+The forecast or historical wind speed in miles per hour. Weather features are included because weather conditions may affect airport operations.
 
 ---
 
 ## Project Workflow
 
-The complete AWS pipeline is:
+The data preparation and model training pipeline is:
 
 ```text
-Historical CBP Data
-        |
-        v
-    Amazon S3
-
-Open-Meteo Historical Weather API
-        |
-        v
-get_weather_data.py
-        |
-        v
-    Amazon S3
-        |
-        v
-preprocessing.py
-        |
-        v
-clean_wait_times.csv
-        |
-        v
-train_model.py
-        |
-        v
-wait_time_model.pt
-        |
-        v
-    Amazon S3
-        |
-        v
-predict.py
-        |
-        +---- Open-Meteo Forecast API
-        |
-        v
-Predicted CBP Wait Time
+Historical CBP Data                 Open-Meteo Historical Weather API
+        |                                         |
+        v                                         v
+   Amazon S3                       AWS Lambda (get_weather_data.py)
+        |                                         |
+        |                                         v
+        |                                    Amazon S3
+        |                                         |
+        +--------------------+--------------------+
+                             v
+                  Amazon Athena (preprocessing.py)
+                             |
+                             v
+                  Amazon S3 (clean_wait_times.csv)
+                             |
+                             v
+                  SageMaker Training (train_model.py)
+                             |
+                             v
+                  Amazon S3 (model.tar.gz)
+                             |
+                             v
+                  SageMaker Serverless Endpoint
 ```
 
-The standalone demo uses a simpler workflow:
+The prediction pipeline is:
 
 ```text
-data/clean_wait_times.csv
+User (bin/demo.py)
         |
         v
-bin/demo.py
-        |
-        +---- Open-Meteo Forecast API
+API Gateway (GET /predict)
         |
         v
-Predicted CBP Wait Time
+AWS Lambda (predict.py) <---- Open-Meteo Forecast API
+        |
+        v
+SageMaker Serverless Endpoint (train_model.py)
+        |
+        v
+Estimated Airport Conditions + Random Forest Prediction
+        |
+        v
+Lambda -> API Gateway -> User
 ```
+
+### S3 Storage
+
+The project bucket is `dtsc3601-airport`.
+
+| S3 key or prefix | Purpose |
+| --- | --- |
+| `data/Awt.cbp.gov_CLT_2023-03-05-2026-25-09.csv` | Original CBP data uploaded before running the pipeline. |
+| `raw/cbp/wait_times.csv` | Isolated copy of raw airport data for Athena. |
+| `api/weather_data.csv` | Historical weather CSV generated by Lambda. |
+| `athena-results/` | Athena query results. |
+| `data/clean_wait_times.csv` | Cleaned training dataset generated by Athena. |
+| `models/` | SageMaker training job outputs, including the model archive. |
+| SageMaker-generated job/model prefixes | Packaged training and inference source and deployment artifacts. |
 
 ---
 
 ## Limitations
 
-The model is trained specifically on CBP processing data from Charlotte Douglas International Airport.
-Future passenger count, flight count, and booth usage are estimated using historical records rather than known information.
-Weather forecasts may also change as the requested date approaches.
+The model is trained specifically on historical CBP processing data from Charlotte Douglas International Airport. It does not predict TSA security wait times, total time through the airport, or wait times at other airports.
+
+Future passenger count, flight count, and booth usage are estimated using historical records rather than known future operating information. Some hours have no historical records and cannot produce predictions. Weather forecasts may also change as the requested date approaches.
