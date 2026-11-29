@@ -8,3 +8,8 @@ weather_data.csv
 /clean_wait_times.csv
 *.pt
 .env
+*.csv
+*.pt
+*.zip
+*.tar.gz
+.env
