@@ -1,6 +1,6 @@
 # Demo to predict airport wait times using AWS API
 import requests
-url = "API_GATEWAY_URL"
+url = "https://nngzr4k3o9.execute-api.us-east-1.amazonaws.com/prod/predict"
 print("Airport Wait Time Predictor\n")
 date_input = input("Enter date (YYYY-MM-DD): ")
 hour = input("Enter hour (0-23): ")
